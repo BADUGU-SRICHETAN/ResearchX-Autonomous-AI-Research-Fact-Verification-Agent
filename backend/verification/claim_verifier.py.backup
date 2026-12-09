@@ -1,0 +1,554 @@
+from backend.agents.ollama_agent import ollama_agent
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+VALID_STATUSES = {
+    "supported",
+    "contradicted",
+    "insufficient_evidence",
+}
+
+BATCH_SIZE = 4
+
+MAX_RELEVANT_SOURCES_PER_CLAIM = 2
+
+MAX_SOURCE_CONTENT_CHARS = 4000
+
+
+# ============================================================
+# SYSTEM PROMPT
+# ============================================================
+
+VERIFIER_SYSTEM_PROMPT = """
+You are the factual claim verification component of ResearchX.
+
+Evaluate claims using ONLY the supplied webpage evidence.
+
+POSSIBLE STATUSES:
+
+supported:
+The evidence directly supports the claim.
+
+contradicted:
+The evidence directly conflicts with the claim.
+
+insufficient_evidence:
+The evidence does not establish whether the claim is true or false.
+
+STRICT RULES:
+
+1. Never use outside knowledge.
+2. Never assume a claim is true.
+3. Never invent quotations.
+4. Never invent source URLs.
+5. Use exact quotations from supplied webpages.
+6. Do not treat missing information as contradiction.
+7. If evidence is ambiguous, use insufficient_evidence.
+8. Evaluate every claim independently.
+9. Return exactly one result for every claim ID.
+10. Cite only webpages that contain the supplied evidence.
+11. A webpage mentioning the same topic does not automatically support a claim.
+
+Return ONLY valid JSON:
+
+{
+    "results": [
+        {
+            "claim_id": 1,
+            "status": "supported",
+            "evidence": "Exact quotation",
+            "source_urls": ["https://example.com"],
+            "explanation": "Brief explanation"
+        }
+    ]
+}
+"""
+
+
+# ============================================================
+# TEXT UTILITIES
+# ============================================================
+
+def normalize_text(text: str) -> str:
+
+    return " ".join(
+        text.lower().split()
+    )
+
+
+def tokenize(text: str) -> set[str]:
+
+    import re
+
+    stop_words = {
+        "the", "is", "are", "was", "were",
+        "a", "an", "and", "or", "of",
+        "to", "in", "on", "for", "with",
+        "by", "from", "that", "this",
+        "these", "those", "as", "at",
+        "it", "its", "be", "been",
+        "has", "have", "had", "can",
+        "could", "may", "might", "will",
+        "would", "should", "their", "they",
+        "them", "he", "she", "we", "you",
+        "your", "our", "which", "who",
+        "what", "when", "where", "how",
+    }
+
+    words = re.findall(
+        r"\b[a-z0-9]+\b",
+        text.lower(),
+    )
+
+    return {
+        word
+        for word in words
+        if len(word) > 2 and word not in stop_words
+    }
+
+
+# ============================================================
+# DEFAULT RESULT
+# ============================================================
+
+def create_empty_result(claim_text: str) -> dict:
+
+    return {
+        "claim": claim_text,
+        "status": "insufficient_evidence",
+        "evidence": "",
+        "source_urls": [],
+        "explanation": "Evidence could not be verified.",
+    }
+
+
+# ============================================================
+# SOURCE RELEVANCE SELECTION
+# ============================================================
+
+def select_relevant_sources(
+    claim: dict,
+    sources: list[dict],
+) -> list[dict]:
+
+    claim_text = claim.get("claim", "")
+
+    original_url = claim.get("source_url", "")
+
+    claim_tokens = tokenize(claim_text)
+
+    ranked_sources = []
+
+    for source in sources:
+
+        content = source.get("content", "")
+
+        url = source.get("url", "")
+
+        if not content or not url:
+            continue
+
+        source_tokens = tokenize(
+            source.get("title", "") + " " + content
+        )
+
+        overlap = len(
+            claim_tokens.intersection(source_tokens)
+        )
+
+        score = overlap / max(
+            len(claim_tokens),
+            1,
+        )
+
+        # Prioritize the original source.
+        if url == original_url:
+            score += 1.0
+
+        ranked_sources.append(
+            (score, source)
+        )
+
+    ranked_sources.sort(
+        key=lambda item: item[0],
+        reverse=True,
+    )
+
+    selected = [
+        source
+        for score, source in ranked_sources[
+            :MAX_RELEVANT_SOURCES_PER_CLAIM
+        ]
+        if score > 0
+    ]
+
+    return selected
+
+
+# ============================================================
+# BUILD BATCH EVIDENCE
+# ============================================================
+
+def build_batch_context(
+    batch: list[dict],
+    sources: list[dict],
+) -> tuple[str, dict]:
+
+    source_map = {}
+
+    claims_text = ""
+
+    for claim_id, item in enumerate(
+        batch,
+        start=1,
+    ):
+
+        relevant_sources = select_relevant_sources(
+            item,
+            sources,
+        )
+
+        claims_text += f"""
+CLAIM ID: {claim_id}
+
+CLAIM:
+{item["claim"]}
+
+ORIGINAL SOURCE:
+{item.get("source_url", "Not specified")}
+
+"""
+
+        for source in relevant_sources:
+
+            url = source["url"]
+
+            source_map[url] = source
+
+    source_text = ""
+
+    for index, source in enumerate(
+        source_map.values(),
+        start=1,
+    ):
+
+        source_text += f"""
+SOURCE {index}
+
+Title:
+{source["title"]}
+
+URL:
+{source["url"]}
+
+Content:
+{source["content"][:MAX_SOURCE_CONTENT_CHARS]}
+
+"""
+
+    return (
+        claims_text + "\nAVAILABLE EVIDENCE:\n" + source_text,
+        source_map,
+    )
+
+
+# ============================================================
+# VERIFY ONE BATCH
+# ============================================================
+
+async def verify_claim_batch(
+    batch: list[dict],
+    sources: list[dict],
+) -> list[dict]:
+
+    context, source_map = build_batch_context(
+        batch,
+        sources,
+    )
+
+    if not source_map:
+
+        return [
+            create_empty_result(item["claim"])
+            for item in batch
+        ]
+
+    prompt = f"""
+Verify the following factual claims independently.
+
+{context}
+
+IMPORTANT:
+
+1. Evaluate each claim separately.
+2. Use only the supplied evidence.
+3. Quote exact webpage text.
+4. Cite only URLs containing the quotation.
+5. Return exactly one result for every claim ID.
+6. Use insufficient_evidence when evidence is inadequate.
+
+Required JSON structure:
+
+{{
+    "results": [
+        {{
+            "claim_id": 1,
+            "status": "supported",
+            "evidence": "Exact quotation from webpage",
+            "source_urls": ["https://example.com"],
+            "explanation": "Short explanation"
+        }}
+    ]
+}}
+
+Do not invent evidence.
+Do not omit claim IDs.
+"""
+
+    try:
+
+        response = await ollama_agent.generate_json(
+            prompt=prompt,
+            system_prompt=VERIFIER_SYSTEM_PROMPT,
+        )
+
+        model_results = response.get(
+            "results",
+            [],
+        )
+
+        if not isinstance(model_results, list):
+
+            raise ValueError(
+                "Invalid verification results."
+            )
+
+    except Exception as exc:
+
+        print(
+            f"ResearchX: Verification batch failed: {exc}",
+            flush=True,
+        )
+
+        return [
+            create_empty_result(item["claim"])
+            for item in batch
+        ]
+
+    results_by_id = {}
+
+    for result in model_results:
+
+        if not isinstance(result, dict):
+            continue
+
+        claim_id = result.get("claim_id")
+
+        if (
+            isinstance(claim_id, int)
+            and not isinstance(claim_id, bool)
+        ):
+
+            results_by_id[claim_id] = result
+
+    verification_results = []
+
+    for index, item in enumerate(
+        batch,
+        start=1,
+    ):
+
+        claim_text = item["claim"]
+
+        result = results_by_id.get(index)
+
+        if not result:
+
+            verification_results.append(
+                create_empty_result(claim_text)
+            )
+
+            continue
+
+        status = result.get(
+            "status",
+            "insufficient_evidence",
+        )
+
+        if status not in VALID_STATUSES:
+
+            status = "insufficient_evidence"
+
+        evidence = result.get(
+            "evidence",
+            "",
+        )
+
+        if not isinstance(evidence, str):
+            evidence = ""
+
+        source_urls = result.get(
+            "source_urls",
+            [],
+        )
+
+        if not isinstance(source_urls, list):
+            source_urls = []
+
+        normalized_evidence = normalize_text(
+            evidence
+        )
+
+        # Verify the quotation against its actual URL.
+        valid_urls = []
+
+        if normalized_evidence:
+
+            for url in source_urls:
+
+                if not isinstance(url, str):
+                    continue
+
+                source = source_map.get(url)
+
+                if not source:
+                    continue
+
+                source_content = normalize_text(
+                    source["content"]
+                )
+
+                if normalized_evidence in source_content:
+
+                    valid_urls.append(url)
+
+        if not valid_urls:
+
+            status = "insufficient_evidence"
+
+            evidence = ""
+
+        explanation = result.get(
+            "explanation",
+            "",
+        )
+
+        if not isinstance(explanation, str):
+            explanation = ""
+
+        verification_results.append({
+
+            "claim": claim_text,
+
+            "status": status,
+
+            "evidence": evidence,
+
+            "source_urls": valid_urls,
+
+            "explanation": explanation,
+
+        })
+
+    return verification_results
+
+
+# ============================================================
+# VERIFY ALL CLAIMS
+# ============================================================
+
+async def verify_claims(
+    claims: list[dict],
+    sources: list[dict],
+) -> list[dict]:
+
+    if not claims:
+        return []
+
+    if not sources:
+
+        return [
+            create_empty_result(
+                item.get("claim", "")
+            )
+            for item in claims
+        ]
+
+    evidence_sources = []
+
+    for source in sources:
+
+        content = source.get(
+            "content",
+            "",
+        ).strip()
+
+        url = source.get(
+            "url",
+            "",
+        )
+
+        if not content or not url:
+            continue
+
+        evidence_sources.append({
+
+            "url": url,
+
+            "title": source.get(
+                "title",
+                "",
+            ),
+
+            "content": content[:MAX_SOURCE_CONTENT_CHARS],
+
+        })
+
+    if not evidence_sources:
+
+        return [
+            create_empty_result(
+                item.get("claim", "")
+            )
+            for item in claims
+        ]
+
+    verification_results = []
+
+    total_batches = (
+        len(claims) + BATCH_SIZE - 1
+    ) // BATCH_SIZE
+
+    for start in range(
+        0,
+        len(claims),
+        BATCH_SIZE,
+    ):
+
+        batch = claims[
+            start:start + BATCH_SIZE
+        ]
+
+        batch_number = (
+            start // BATCH_SIZE
+        ) + 1
+
+        print(
+            f"ResearchX: Verifying claim batch "
+            f"{batch_number}/{total_batches}",
+            flush=True,
+        )
+
+        batch_results = await verify_claim_batch(
+            batch=batch,
+            sources=evidence_sources,
+        )
+
+        verification_results.extend(
+            batch_results
+        )
+
+    return verification_results
