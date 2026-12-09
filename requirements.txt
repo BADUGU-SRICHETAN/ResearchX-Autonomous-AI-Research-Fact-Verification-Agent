@@ -1,0 +1,14 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+streamlit>=1.42,<2
+requests>=2.32,<3
+httpx>=0.28,<1
+aiohttp>=3.11,<4
+python-dotenv>=1,<2
+pydantic>=2.10,<3
+langgraph>=0.2.60,<1
+mcp>=1.12,<2
+ddgs>=9,<10
+beautifulsoup4>=4.12,<5
+google-genai>=2.34,<3
+pytest>=8,<9
